@@ -1,0 +1,31 @@
+{
+  "name": {
+    "zh_CN": "Komari DNS 管理",
+    "en": "Komari DNSHub"
+  },
+  "short": "dnshub",
+  "description": {
+    "zh_CN": "在 Komari 中统一管理多家 DNS 服务商的账号、域名和解析记录，并支持 Cloudflare 优选 IP 定时写入。",
+    "en": "Manage DNS accounts, domains and records of several providers from Komari, with scheduled Cloudflare preferred-IP updates."
+  },
+  "author": "chrimast",
+  "version": "1.0.0",
+  "komari": ">=1.4.3",
+  "entry": "script.js",
+  "permissions": {
+    "node": true,
+    "allowRoutes": true,
+    "allowSystemRPC": true,
+    "timeout": 60
+  },
+  "pages": [
+    {
+      "file": "pages/admin.html",
+      "title": {
+        "zh_CN": "DNS 管理",
+        "en": "DNSHub"
+      },
+      "visibility": "admin"
+    }
+  ]
+}

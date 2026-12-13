@@ -1,0 +1,13 @@
+{
+  "name": "komari-plugin-dnshub",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Komari DNSHub plugin (DNS accounts, domains, records and preferred-IP jobs)",
+  "scripts": {
+    "build": "node scripts/build-core.js",
+    "test": "node --test --test-timeout=30000 tests/"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

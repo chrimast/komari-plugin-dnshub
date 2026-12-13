@@ -1,0 +1,296 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = require("node:module");
+
+const ORIGIN = "https://komari.example.com";
+const ADMIN = { principal: { username: "root", roles: ["admin"] } };
+const SECRET = "cf-secret-token-123456";
+
+function response() {
+  return {
+    headers: {}, statusCode: 200, body: "", chunks: [], ended: false,
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    write(chunk) { this.chunks.push(Buffer.from(chunk)); },
+    end(text) { if (text) this.body = text; this.ended = true; },
+    get json() { return JSON.parse(this.body); },
+  };
+}
+
+// A tiny Cloudflare: one zone, in-memory records.
+function fakeCloudflare() {
+  const cf = { zones: [{ id: "zone1", name: "example.com" }], records: [], calls: [], nextId: 1, fail: "" };
+  cf.fetch = async (url, init) => {
+    url = String(url); init = init || {};
+    if (url.startsWith("https://www.wetest.vip/")) {
+      return { ok: true, status: 200, json: async () => ({ code: 200, info: { DEF: [{ ip: "1.1.1.1" }], CT: [{ ip: "2.2.2.2" }, { ip: "2.2.2.3" }], CU: [{ ip: "3.3.3.3" }], CM: [{ ip: "4.4.4.4" }] } }) };
+    }
+    assert.ok(url.startsWith("https://api.cloudflare.com/client/v4"), "unexpected URL " + url);
+    const parsed = new URL(url);
+    const route = parsed.pathname.replace("/client/v4", "");
+    cf.calls.push({ method: init.method, route, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+    const ok = (result, extra) => ({ ok: true, status: 200, json: async () => Object.assign({ success: true, result }, extra || {}) });
+    if (cf.fail) return { ok: true, status: 200, json: async () => ({ success: false, errors: [{ message: cf.fail }] }) };
+    if (route === "/zones" && init.method === "GET") return ok(cf.zones, { result_info: { total_count: cf.zones.length } });
+    const match = /^\/zones\/zone1\/dns_records(?:\/(.+))?$/.exec(route);
+    if (match) {
+      const id = match[1];
+      if (init.method === "GET" && !id) {
+        const name = parsed.searchParams.get("name"); const type = parsed.searchParams.get("type");
+        const rows = cf.records.filter((r) => (!name || r.name === name) && (!type || r.type === type));
+        return ok(rows, { result_info: { total_count: rows.length } });
+      }
+      if (init.method === "GET") return ok(cf.records.find((r) => r.id === id));
+      const body = JSON.parse(init.body || "{}");
+      // Like the real API, store the fully qualified name.
+      const fqdn = (name) => (name === "@" ? "example.com" : (String(name).endsWith("example.com") ? name : name + ".example.com"));
+      if (init.method === "POST") { const row = Object.assign({ id: "r" + cf.nextId++ }, body, { name: fqdn(body.name) }); cf.records.push(row); return ok(row); }
+      if (init.method === "PATCH") { Object.assign(cf.records.find((r) => r.id === id), body, body.name ? { name: fqdn(body.name) } : {}); return ok({ id }); }
+      if (init.method === "DELETE") { cf.records = cf.records.filter((r) => r.id !== id); return ok({ id }); }
+    }
+    throw new Error("unexpected Cloudflare call " + init.method + " " + route);
+  };
+  return cf;
+}
+
+async function withPlugin(fn) {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "dnshub-plugin-"));
+  const originalLoad = Module._load;
+  const originalFetch = global.fetch;
+  const routes = new Map();
+  const crons = [];
+  const cf = fakeCloudflare();
+  const mockServer = { route(method, url, handler) { routes.set(method + " " + url, handler); }, cron(expression, handler) { crons.push({ expression, handler }); } };
+  Module._load = function (request, parent, isMain) { return request === "server" ? mockServer : originalLoad.call(this, request, parent, isMain); };
+  global.__storageDir__ = storage;
+  global.fetch = cf.fetch;
+  const target = require.resolve("../dnshub/index");
+  delete require.cache[target];
+  const plugin = require(target);
+  plugin.load();
+  async function call(method, suffix, options) {
+    options = options || {};
+    const handler = routes.get(method + " /api/dnshub" + suffix);
+    assert.ok(handler, "route missing: " + method + " " + suffix);
+    const req = {
+      headers: Object.assign({ origin: ORIGIN, host: "komari.example.com", "content-type": "application/json" }, options.headers || {}),
+      query: options.query || {}, body: options.body === undefined ? "" : (typeof options.body === "string" ? options.body : JSON.stringify(options.body)),
+      context: options.context === undefined ? ADMIN : options.context,
+    };
+    const res = response();
+    await handler(req, res);
+    return res;
+  }
+  try { await fn({ call, cf, storage, plugin, routes, crons }); }
+  finally {
+    plugin.unload();
+    Module._load = originalLoad; global.fetch = originalFetch; delete global.__storageDir__;
+    delete require.cache[target];
+    fs.rmSync(storage, { recursive: true, force: true });
+  }
+}
+
+async function addAccount(call, extra) {
+  const res = await call("POST", "/admin/accounts/save", { body: Object.assign({ name: "cf-main", provider: "cloudflare", credentials: { apikey: SECRET } }, extra || {}) });
+  assert.equal(res.statusCode, 201, res.body);
+  return res.json.account;
+}
+
+test("routes require a Komari administrator", async () => {
+  await withPlugin(async ({ call }) => {
+    assert.equal((await call("GET", "/admin/bootstrap", { context: {} })).statusCode, 401);
+    assert.equal((await call("GET", "/admin/bootstrap", { context: { principal: { username: "u", roles: ["user"] } } })).statusCode, 403);
+    assert.equal((await call("GET", "/admin/bootstrap")).statusCode, 200);
+  });
+});
+
+test("write requests need a same-origin request or bearer token", async () => {
+  await withPlugin(async ({ call }) => {
+    const body = { name: "a", provider: "cloudflare", credentials: { apikey: SECRET } };
+    assert.equal((await call("POST", "/admin/accounts/save", { body, headers: { origin: "https://evil.example" } })).statusCode, 403);
+    assert.equal((await call("POST", "/admin/accounts/save", { body, headers: { origin: "" } })).statusCode, 403);
+    assert.equal((await call("POST", "/admin/accounts/save", { body, headers: { origin: "", authorization: "Bearer abc" } })).statusCode, 201);
+    assert.equal((await call("POST", "/admin/accounts/save", { body, headers: { "content-type": "text/plain" } })).statusCode, 415);
+  });
+});
+
+test("credentials are stored 0600 and never returned to the browser", async () => {
+  await withPlugin(async ({ call, storage }) => {
+    const account = await addAccount(call);
+    assert.deepEqual(account.configured, ["apikey"]);
+    const boot = await call("GET", "/admin/bootstrap");
+    assert.ok(!boot.body.includes(SECRET));
+    assert.ok(boot.json.providers.length >= 7);
+    const file = path.join(storage, "dnshub", "state.json");
+    assert.ok(fs.readFileSync(file, "utf8").includes(SECRET));
+    if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  });
+});
+
+test("editing an account keeps blank credentials and rejects missing ones", async () => {
+  await withPlugin(async ({ call, cf }) => {
+    const account = await addAccount(call);
+    const edit = await call("POST", "/admin/accounts/save", { body: { id: account.id, name: "renamed", provider: "cloudflare", credentials: { apikey: "" } } });
+    assert.equal(edit.statusCode, 200);
+    await call("GET", "/admin/domains", { query: { account: account.id } });
+    assert.equal(cf.calls[0].headers.Authorization.endsWith(SECRET), true);
+    const missing = await call("POST", "/admin/accounts/save", { body: { name: "x", provider: "aliyun", credentials: { AccessKeyId: "id" } } });
+    assert.equal(missing.statusCode, 422);
+    assert.equal((await call("POST", "/admin/accounts/save", { body: { name: "x", provider: "nope", credentials: {} } })).statusCode, 422);
+  });
+});
+
+test("domain list and record CRUD go through the provider", async () => {
+  await withPlugin(async ({ call, cf }) => {
+    const account = await addAccount(call);
+    const domains = await call("GET", "/admin/domains", { query: { account: account.id } });
+    assert.equal(domains.json.data.list[0].Domain, "example.com");
+    const scope = { account: account.id, domain: "example.com", domainId: "zone1" };
+    const created = await call("POST", "/admin/records/save", { body: Object.assign({ Name: "www", Type: "A", Value: "203.0.113.5", Line: "0", TTL: 300 }, scope) });
+    assert.equal(created.statusCode, 201, created.body);
+    const id = created.json.data.RecordId;
+    const listed = await call("GET", "/admin/records", { query: scope });
+    assert.equal(listed.json.data.list.length, 1);
+    assert.equal(listed.json.data.list[0].Value, "203.0.113.5");
+    const updated = await call("POST", "/admin/records/save", { body: Object.assign({ RecordId: id, Name: "www", Type: "A", Value: "203.0.113.6", Line: "0", TTL: 300 }, scope) });
+    assert.equal(updated.statusCode, 200, updated.body);
+    assert.equal(cf.records[0].content, "203.0.113.6");
+    const removed = await call("POST", "/admin/records/delete", { body: Object.assign({ RecordId: id }, scope) });
+    assert.equal(removed.statusCode, 200);
+    assert.equal(cf.records.length, 0);
+  });
+});
+
+test("record input is validated before any vendor call", async () => {
+  await withPlugin(async ({ call, cf }) => {
+    const account = await addAccount(call);
+    const scope = { account: account.id, domain: "example.com", domainId: "zone1" };
+    const bad = [
+      { Name: "", Type: "A", Value: "1.1.1.1" },
+      { Name: "www", Type: "A B", Value: "1.1.1.1" },
+      { Name: "www", Type: "A", Value: "1.1.1.1", TTL: 0 },
+      { Name: "www", Type: "MX", Value: "mail.example.com", MX: 70000 },
+    ];
+    for (const record of bad) assert.equal((await call("POST", "/admin/records/save", { body: Object.assign({}, scope, record) })).statusCode, 422, JSON.stringify(record));
+    assert.equal((await call("POST", "/admin/records/save", { body: { account: "not-a-uuid", domain: "example.com", Name: "a", Type: "A", Value: "1.1.1.1" } })).statusCode, 400);
+    assert.equal(cf.calls.length, 0);
+  });
+});
+
+test("vendor errors are returned without leaking the stored credential", async () => {
+  await withPlugin(async ({ call, cf }) => {
+    const account = await addAccount(call);
+    cf.fail = "bad token " + SECRET;
+    const res = await call("GET", "/admin/domains", { query: { account: account.id } });
+    assert.equal(res.statusCode, 502);
+    assert.ok(!res.body.includes(SECRET));
+    assert.match(res.json.message, /bad token \*\*\*/);
+  });
+});
+
+test("preferred IPs are written per carrier line and reused on the next run", async () => {
+  await withPlugin(async ({ call, cf }) => {
+    const account = await addAccount(call);
+    const body = { accountId: account.id, domain: "example.com", domainId: "zone1", name: "cf", cdnType: "1", ipType: "v4", recordNum: 2, ttl: 600 };
+    const first = await call("POST", "/admin/optimize/apply", { body });
+    assert.equal(first.statusCode, 200, first.body);
+    assert.ok(first.json.data.added >= 1);
+    const count = cf.records.length;
+    assert.ok(count >= 1 && cf.records.every((r) => r.type === "A"));
+    const second = await call("POST", "/admin/optimize/apply", { body });
+    assert.equal(second.statusCode, 200, second.body);
+    assert.equal(second.json.data.added, 0);
+    assert.equal(cf.records.length, count);
+    assert.equal((await call("POST", "/admin/optimize/apply", { body: Object.assign({}, body, { recordNum: 9 }) })).statusCode, 422);
+    assert.equal((await call("POST", "/admin/optimize/apply", { body: Object.assign({}, body, { cdnType: "9" }) })).statusCode, 422);
+  });
+});
+
+test("scheduled jobs run when due and are skipped when disabled or recent", async () => {
+  await withPlugin(async ({ call, cf, plugin, crons }) => {
+    assert.equal(crons.length, 1);
+    const account = await addAccount(call);
+    const saved = await call("POST", "/admin/optimize/jobs/save", { body: { accountId: account.id, domain: "example.com", domainId: "zone1", name: "cf", cdnType: "1", ipType: "v4", recordNum: 1, ttl: 600, intervalHours: 6 } });
+    assert.equal(saved.statusCode, 201, saved.body);
+    const job = saved.json.job;
+    await plugin._test.runDueJobs();
+    const state = plugin._test.readState();
+    assert.match(state.jobs[0].lastResult, /^ok /);
+    const written = cf.records.length;
+    assert.ok(written >= 1);
+    cf.calls.length = 0;
+    await plugin._test.runDueJobs(); // ran just now: not due again
+    assert.equal(cf.calls.length, 0);
+    await call("POST", "/admin/optimize/jobs/save", { body: { id: job.id, enabled: false } });
+    state.jobs[0].lastRunAt = new Date(Date.now() - 7 * 3600 * 1000).toISOString();
+    await plugin._test.runDueJobs();
+    assert.equal(cf.calls.length, 0);
+    const run = await call("POST", "/admin/optimize/jobs/run", { body: { id: job.id } });
+    assert.equal(run.statusCode, 200, run.body);
+  });
+});
+
+test("a failing job records the error instead of throwing", async () => {
+  await withPlugin(async ({ call, cf, plugin }) => {
+    const account = await addAccount(call);
+    await call("POST", "/admin/optimize/jobs/save", { body: { accountId: account.id, domain: "example.com", domainId: "zone1", name: "cf", cdnType: "1", ipType: "v4", recordNum: 1, ttl: 600, intervalHours: 1 } });
+    cf.fail = "zone locked";
+    await plugin._test.runDueJobs();
+    const job = plugin._test.readState().jobs[0];
+    assert.match(job.lastResult, /^error .*zone locked/);
+    assert.ok(job.lastRunAt);
+  });
+});
+
+test("deleting an account removes its jobs and writes an audit trail", async () => {
+  await withPlugin(async ({ call }) => {
+    const account = await addAccount(call);
+    await call("POST", "/admin/optimize/jobs/save", { body: { accountId: account.id, domain: "example.com", name: "cf", intervalHours: 6 } });
+    const removed = await call("POST", "/admin/accounts/delete", { body: { id: account.id } });
+    assert.equal(removed.json.removedJobs, 1);
+    const boot = await call("GET", "/admin/bootstrap");
+    assert.equal(boot.json.accounts.length, 0);
+    assert.equal(boot.json.jobs.length, 0);
+    const audit = await call("GET", "/admin/audit");
+    assert.deepEqual(audit.json.events.map((e) => e.action).slice(0, 2), ["account.delete", "job.create"]);
+    assert.ok(!JSON.stringify(audit.json).includes(SECRET));
+  });
+});
+
+test("update check reports a newer release and refuses a bad package", async () => {
+  await withPlugin(async ({ call }) => {
+    global.fetch = async (url) => {
+      assert.ok(String(url).startsWith("https://api.github.com/repos/chrimast/komari-plugin-dnshub/"));
+      return { ok: true, status: 200, json: async () => ({ tag_name: "v9.0.0", html_url: "https://github.com/chrimast/komari-plugin-dnshub/releases/tag/v9.0.0", published_at: "2026-01-01T00:00:00Z", assets: [] }) };
+    };
+    const check = await call("GET", "/admin/update/check");
+    assert.equal(check.json.updateAvailable, true);
+    assert.equal((await call("GET", "/admin/update-package", { query: { version: "0.0.1" } })).statusCode, 400);
+    assert.equal((await call("GET", "/admin/update-package", { query: { version: "9.0.0" } })).statusCode, 502);
+  });
+});
+
+test("a first run reports no storage error", async () => {
+  await withPlugin(async ({ call }) => {
+    const boot = await call("GET", "/admin/bootstrap");
+    assert.equal(boot.json.storageError, "");
+  });
+});
+
+test("an unreadable state file is kept aside instead of being overwritten", async () => {
+  await withPlugin(async ({ call, storage, plugin }) => {
+    fs.mkdirSync(path.join(storage, "dnshub"), { recursive: true });
+    fs.writeFileSync(path.join(storage, "dnshub", "state.json"), "{not json");
+    plugin.unload();
+    const boot = await call("GET", "/admin/bootstrap");
+    assert.match(boot.json.storageError, /state\.json\.corrupt-/);
+    await addAccount(call);
+    const files = fs.readdirSync(path.join(storage, "dnshub"));
+    assert.ok(files.some((name) => name.startsWith("state.json.corrupt-")), files.join(","));
+    assert.equal(fs.readFileSync(path.join(storage, "dnshub", files.find((n) => n.startsWith("state.json.corrupt-"))), "utf8"), "{not json");
+  });
+});

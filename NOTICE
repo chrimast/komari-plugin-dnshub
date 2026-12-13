@@ -1,0 +1,10 @@
+Komari DNSHub includes the DNS provider adapters and preferred-IP logic of CF-Monitor (src/dnshub).
+
+CF-Monitor
+Copyright (c) 2026 huilang-me
+Licensed under the MIT License
+https://github.com/huilang-me/cf-monitor
+
+The adapters are vendored unchanged in dnshub/vendor/providers and dnshub/vendor/optimize.js. Only
+dnshub/vendor/crypto.js and dnshub/vendor/md5.js are rewritten, to use Komari's Node-style crypto module
+instead of WebCrypto. dnshub/core.js is generated from dnshub/vendor by scripts/build-core.js.
