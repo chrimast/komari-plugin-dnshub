@@ -294,3 +294,109 @@ test("an unreadable state file is kept aside instead of being overwritten", asyn
     assert.equal(fs.readFileSync(path.join(storage, "dnshub", files.find((n) => n.startsWith("state.json.corrupt-"))), "utf8"), "{not json");
   });
 });
+
+// ---- online update on the page (same flow as KNS: check -> install button -> download -> Komari upload) ----
+const vm = require("node:vm");
+const DNS_PAGE = fs.readFileSync(path.join(__dirname, "../pages/admin.html"), "utf8");
+
+function fakeEl() {
+  return { hidden: false, disabled: false, textContent: "", className: "", listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } };
+}
+function updateModule({ confirmAnswer = true, steps = {} } = {}) {
+  const block = /\/\/ <plugin-update>([\s\S]*?)\/\/ <\/plugin-update>/.exec(DNS_PAGE);
+  assert.ok(block, "page has a <plugin-update> block");
+  const els = {};
+  const said = [];
+  const calls = [];
+  const state = { reloaded: 0, confirms: 0 };
+  const reply = (body, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body, blob: async () => ({ size: 10, slice: (a, b) => ({ size: b - a }) }) });
+  const ctx = {
+    $: (id) => (els[id] = els[id] || fakeEl()),
+    say: (id, text, kind) => said.push({ id, text, kind }),
+    api: async (method, route) => { calls.push({ api: method + " " + route }); if (steps.check instanceof Error) throw steps.check; return steps.check; },
+    API: "/api/dnshub/admin",
+    FormData: class { constructor() { this.parts = {}; } append(k, v) { this.parts[k] = v; } },
+    window: { confirm: () => { state.confirms++; return confirmAnswer; } },
+    location: { reload: () => { state.reloaded++; } },
+    setTimeout: (fn) => fn(),
+    fetch: async (url, options) => {
+      calls.push({ url, method: options && options.method, body: options && options.body });
+      if (/update-package/.test(url)) return steps.download || reply({}, true);
+      if (/upload\/init/.test(url)) return reply({ status: "success", data: { upload_id: "u1", chunk_size: 4 } });
+      if (/upload\/chunk/.test(url)) return steps.chunk ? steps.chunk(options) : reply({ status: "success", data: {} });
+      if (/upload\/merge/.test(url)) return reply({ status: "success", data: {} });
+      if (/upload\/cancel/.test(url)) return reply({ status: "success", data: {} });
+      throw new Error("unexpected fetch " + url);
+    },
+  };
+  vm.runInNewContext(block[1] + "\nthis.__exports = { checkUpdate, installUpdate };", ctx);
+  return { ...ctx.__exports, els, said, calls, state };
+}
+
+test("the update controls live in their own card that is never hidden, apart from the first-run card", () => {
+  const start = /<div class="card hero" id="startCard">([\s\S]*?)<\/div>\s*<div id="storageNotice"/.exec(DNS_PAGE);
+  assert.ok(start, "startCard block");
+  assert.doesNotMatch(start[1], /id="checkUpdate"|id="installUpdate"/);
+  const card = /<div class="card"[^>]*id="pluginUpdateCard"[^>]*>([\s\S]*?)<p id="pluginUpdateStatus"/.exec(DNS_PAGE);
+  assert.ok(card, "pluginUpdateCard");
+  assert.doesNotMatch(card[0].split(">")[0], /hidden/);
+  assert.match(card[1], /id="checkUpdate"/);
+  assert.match(card[1], /id="installUpdate"[^>]*hidden/);
+  // adding an account stays possible once accounts exist: the page no longer hides the card with the add button
+  assert.doesNotMatch(DNS_PAGE, /startCard"\)\.hidden/);
+  assert.match(DNS_PAGE, /id="goAccounts"/);
+});
+
+test("check offers an install button only for a newer release", async () => {
+  const newer = updateModule({ steps: { check: { ok: true, currentVersion: "1.0.1", latestVersion: "1.2.0", updateAvailable: true } } });
+  await newer.checkUpdate();
+  assert.equal(newer.els.installUpdate.hidden, false);
+  assert.equal(newer.els.installUpdate.textContent, "安装 v1.2.0");
+  assert.match(newer.els.mVersionFoot.textContent, /1\.2\.0/);
+  const same = updateModule({ steps: { check: { ok: true, currentVersion: "1.2.0", latestVersion: "1.2.0", updateAvailable: false } } });
+  await same.checkUpdate();
+  assert.equal(same.els.installUpdate.hidden, true);
+  const odd = updateModule({ steps: { check: { ok: true, currentVersion: "1.0.1", latestVersion: "1.2.0-beta", updateAvailable: true } } });
+  await odd.checkUpdate();
+  assert.equal(odd.els.installUpdate.hidden, true, "only plain x.y.z versions can be installed");
+});
+
+test("a silent check at page load never shows an error", async () => {
+  const failing = updateModule({ steps: { check: new Error("offline") } });
+  assert.equal(await failing.checkUpdate({ silent: true }), null);
+  assert.equal(failing.said.filter((s) => s.kind === "error").length, 0);
+  const loud = updateModule({ steps: { check: new Error("offline") } });
+  await loud.checkUpdate();
+  assert.equal(loud.said.filter((s) => s.kind === "error").length, 1);
+});
+
+test("install downloads the verified package and hands it to Komari in chunks, then reloads", async () => {
+  const m = updateModule({ steps: { check: { ok: true, currentVersion: "1.0.1", latestVersion: "1.2.0", updateAvailable: true } } });
+  await m.checkUpdate();
+  await m.installUpdate();
+  const urls = m.calls.filter((c) => c.url).map((c) => c.url.replace("/api/dnshub/admin", ""));
+  assert.deepEqual(urls, ["/update-package?version=1.2.0", "/api/admin/upload/init", "/api/admin/upload/chunk", "/api/admin/upload/chunk", "/api/admin/upload/chunk", "/api/admin/upload/merge"]);
+  assert.deepEqual(JSON.parse(m.calls.find((c) => /upload\/init/.test(c.url || "")).body), { purpose: "plugin", size: 10, filename: "dnshub.zip" });
+  assert.equal(m.state.confirms, 1);
+  assert.equal(m.state.reloaded, 1);
+});
+
+test("a failed chunk cancels the upload, never merges and re-enables the buttons", async () => {
+  const m = updateModule({ steps: { check: { ok: true, currentVersion: "1.0.1", latestVersion: "1.2.0", updateAvailable: true }, chunk: () => ({ ok: false, status: 500, json: async () => ({ status: "error", message: "磁盘已满" }) }) } });
+  await m.checkUpdate();
+  await m.installUpdate();
+  const urls = m.calls.filter((c) => c.url).map((c) => c.url);
+  assert.ok(urls.some((u) => /upload\/cancel/.test(u)));
+  assert.ok(!urls.some((u) => /upload\/merge/.test(u)));
+  assert.equal(m.state.reloaded, 0);
+  assert.equal(m.els.installUpdate.disabled, false);
+  assert.equal(m.els.checkUpdate.disabled, false);
+  assert.ok(m.said.some((s) => s.kind === "error" && /磁盘已满/.test(s.text)));
+});
+
+test("declining the confirmation downloads nothing", async () => {
+  const m = updateModule({ confirmAnswer: false, steps: { check: { ok: true, currentVersion: "1.0.1", latestVersion: "1.2.0", updateAvailable: true } } });
+  await m.checkUpdate();
+  await m.installUpdate();
+  assert.equal(m.calls.filter((c) => c.url).length, 0);
+});

@@ -343,11 +343,11 @@
       <div class="metric"><div class="metric-top"><span>插件版本</span></div><strong id="mVersion">-</strong><span class="metric-foot" id="mVersionFoot">未检查更新</span></div>
     </div>
     <div class="card hero" id="startCard">
-      <div class="hero-copy"><h2>开始使用</h2><p class="muted">先在“账号”里添加一个 DNS 厂商的 API 凭证，再到“域名与解析”选择账号查看域名和记录。</p></div>
-      <div class="actions"><button id="goAccounts" type="button">添加账号</button><button id="checkUpdate" class="secondary" type="button">检查更新</button></div>
+      <div class="hero-copy"><h2 id="startTitle">开始使用</h2><p class="muted" id="startText">先在“账号”里添加一个 DNS 厂商的 API 凭证，再到“域名与解析”选择账号查看域名和记录。</p></div>
+      <div class="actions"><button id="goAccounts" type="button">添加账号</button></div>
     </div>
     <div id="storageNotice" class="notice" hidden></div>
-    <div id="updateBox" class="card" hidden></div>
+    <div class="card" id="pluginUpdateCard"><h2>插件更新</h2><p class="muted small">检查官方发布的新版本，并在确认后安装。</p><div class="actions"><button id="checkUpdate" class="secondary" type="button">检查更新</button><button id="installUpdate" type="button" hidden>安装更新</button></div><p id="pluginUpdateStatus" class="status muted" role="status"></p></div>
   </section>
 
   <section id="accounts" class="panel">
@@ -503,7 +503,7 @@
     if (name === "records" || name === "optimize") ensureDomains(name === "records" ? $("recAccount") : $("optAccount"), name === "records" ? $("recDomain") : $("optDomain"));
   }
   document.querySelectorAll(".nav .tab").forEach((tab) => tab.addEventListener("click", () => showPanel(tab.dataset.panel)));
-  $("goAccounts").addEventListener("click", () => showPanel("accounts"));
+  $("goAccounts").addEventListener("click", () => { showPanel("accounts"); openAccount(null); });
 
   function applyTheme(choice) {
     try { if (choice === "auto") sessionStorage.removeItem("dnshub-preview-appearance"); else sessionStorage.setItem("dnshub-preview-appearance", choice); } catch (_) {}
@@ -534,27 +534,72 @@
     $("mProvidersFoot").textContent = boot.providers.map((p) => p.name).join(" · ");
     $("mVersion").textContent = "v" + boot.version;
     const notice = $("storageNotice"); notice.hidden = !boot.storageError; notice.textContent = boot.storageError || "";
-    $("startCard").hidden = boot.accounts.length > 0;
+    const hasAccounts = boot.accounts.length > 0;
+    $("startTitle").textContent = hasAccounts ? "账号" : "开始使用";
+    $("startText").textContent = hasAccounts ? "已添加 " + boot.accounts.length + " 个账号。可以继续添加，或到“域名与解析”管理记录。" : "先在“账号”里添加一个 DNS 厂商的 API 凭证，再到“域名与解析”选择账号查看域名和记录。";
     renderAccounts(); renderJobs();
     fillAccountSelect($("recAccount"), true); fillAccountSelect($("optAccount"), true);
   }
 
-  $("checkUpdate").addEventListener("click", (event) => guard(event.currentTarget, "globalStatus", async () => {
-    say("globalStatus", "正在检查更新…");
-    const info = await api("GET", "/update/check");
-    const box = $("updateBox"); box.hidden = false; clear(box);
-    $("mVersionFoot").textContent = info.noRelease ? "尚无正式发布" : (info.updateAvailable ? "有新版本 v" + info.latestVersion : "已是最新");
-    box.appendChild(h("h2", { text: info.updateAvailable ? "发现新版本 v" + info.latestVersion : (info.noRelease ? "还没有正式发布" : "已是最新版本") }));
-    box.appendChild(h("p", { class: "muted small", text: "当前版本 v" + info.currentVersion + " · 检查时间 " + (info.checkedAt || "") }));
-    if (info.updateAvailable) {
-      box.appendChild(h("div", { class: "actions" }, [
-        h("a", { href: API + "/update-package?version=" + encodeURIComponent(info.latestVersion) }, "下载已校验的更新包"),
-        h("a", { href: info.latestUrl, target: "_blank", rel: "noopener noreferrer" }, "查看发布说明"),
-      ]));
-      box.appendChild(h("p", { class: "muted small", text: "下载的 zip 通过 SHA-256 校验后，再到 Komari 插件管理中上传安装。" }));
+  // <plugin-update>
+  let pendingVersion = "";
+  function updateMessage(info) {
+    if (info.noRelease) return "还没有正式发布。";
+    if (info.updateAvailable) return "发现新版本 v" + info.latestVersion + "（当前 v" + info.currentVersion + "），可以安装更新。";
+    if (info.latestVersion && info.latestVersion !== info.currentVersion) return "当前 v" + info.currentVersion + " 高于发布页最新 v" + info.latestVersion + "，不会自动安装。";
+    return "当前 v" + info.currentVersion + " 已是最新。";
+  }
+  function applyUpdateInfo(info) {
+    const install = $("installUpdate");
+    pendingVersion = info.updateAvailable && /^\d+\.\d+\.\d+$/.test(String(info.latestVersion)) ? info.latestVersion : "";
+    install.hidden = !pendingVersion;
+    if (pendingVersion) install.textContent = "安装 v" + pendingVersion;
+    $("mVersionFoot").textContent = info.noRelease ? "尚无正式发布" : (pendingVersion ? "有新版本 v" + pendingVersion : "已是最新");
+    say("pluginUpdateStatus", updateMessage(info), pendingVersion ? "success" : "muted");
+  }
+  async function checkUpdate(options) {
+    const silent = !!(options && options.silent);
+    if (!silent) say("pluginUpdateStatus", "正在检查 GitHub 最新发布…", "muted");
+    try { const info = await api("GET", "/update/check"); applyUpdateInfo(info); return info; }
+    catch (error) { if (!silent) say("pluginUpdateStatus", error.message || "无法检查更新。", "error"); return null; }
+  }
+  async function uploadRequest(route, body, multipart) {
+    const response = await fetch(route, { method: "POST", credentials: "same-origin", cache: "no-store", headers: multipart ? undefined : { "Content-Type": "application/json" }, body: multipart ? body : JSON.stringify(body) });
+    let payload; try { payload = await response.json(); } catch (_) { throw new Error("Komari 返回了无法读取的上传结果。"); }
+    if (!response.ok || payload.status !== "success") throw new Error(payload.message || "Komari 插件上传失败。");
+    return payload.data;
+  }
+  async function installUpdate() {
+    const version = pendingVersion; if (!version) return;
+    if (!window.confirm("安装 DNSHub v" + version + "？\n将从官方 GitHub 发布页下载并校验更新包，再由 Komari 替换并重启插件，页面会短暂中断。已保存的账号和任务不受影响。")) return;
+    const install = $("installUpdate"), check = $("checkUpdate");
+    install.disabled = true; check.disabled = true;
+    let uploadId = "", merging = false;
+    try {
+      say("pluginUpdateStatus", "正在下载并校验更新包…", "muted");
+      const response = await fetch(API + "/update-package?version=" + encodeURIComponent(version), { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) { let problem; try { problem = await response.json(); } catch (_) {} throw new Error(problem && problem.message || "无法下载插件更新包。"); }
+      const blob = await response.blob(); if (!blob.size) throw new Error("插件更新包为空。");
+      const init = await uploadRequest("/api/admin/upload/init", { purpose: "plugin", size: blob.size, filename: "dnshub.zip" });
+      uploadId = String(init && init.upload_id || ""); const chunkSize = Number(init && init.chunk_size);
+      if (!uploadId || !Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 8 * 1024 * 1024) throw new Error("Komari 返回的上传会话无效。");
+      for (let offset = 0, index = 0; offset < blob.size; offset += chunkSize, index++) {
+        const form = new FormData(); form.append("upload_id", uploadId); form.append("chunk_index", String(index)); form.append("chunk_data", blob.slice(offset, offset + chunkSize), "dnshub.zip");
+        await uploadRequest("/api/admin/upload/chunk", form, true);
+      }
+      say("pluginUpdateStatus", "正在安装更新，插件即将重启…", "muted");
+      merging = true; await uploadRequest("/api/admin/upload/merge", { upload_id: uploadId });
+      say("pluginUpdateStatus", "更新已提交，正在重新加载页面…", "success");
+      setTimeout(() => location.reload(), 1500);
+    } catch (error) {
+      if (uploadId && !merging) { try { await uploadRequest("/api/admin/upload/cancel", { upload_id: uploadId }); } catch (_) {} }
+      say("pluginUpdateStatus", merging ? "安装结果未能确认，请到 Komari 插件管理核对。" : "更新未完成：" + (error.message || "请稍后重试。"), "error");
+      install.disabled = false; check.disabled = false;
     }
-    say("globalStatus", "", "muted");
-  }));
+  }
+  // </plugin-update>
+  $("checkUpdate").addEventListener("click", () => checkUpdate());
+  $("installUpdate").addEventListener("click", () => installUpdate());
   $("refreshAll").addEventListener("click", (event) => guard(event.currentTarget, "globalStatus", async () => { await loadBoot(); say("globalStatus", "已刷新。", "success"); }));
 
   // ---- accounts ------------------------------------------------------------
@@ -782,7 +827,7 @@
     } catch (error) { say("globalStatus", error.message, "error"); }
   }
 
-  loadBoot().catch((error) => say("globalStatus", error.message, "error"));
+  loadBoot().then(() => checkUpdate({ silent: true })).catch((error) => say("globalStatus", error.message, "error"));
 })();
 </script>
 </body>

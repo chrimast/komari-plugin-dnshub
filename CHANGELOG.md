@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- Fix: after an account was added, the "开始使用" card (with the add-account and check-update buttons) was hidden, so neither could be clicked. The card now stays, switches to an "账号" summary and keeps the add-account button.
+- New: a permanent "插件更新" card with check / install buttons, following the KNS flow: check GitHub, confirm, download and verify the package, hand it to Komari in chunks (replaces and restarts the plugin), reload. A failed upload is cancelled and never merged. The page also checks silently at load.
+
 ## 1.0.1
 
 - Fix: the plugin page was squeezed to a 300px column and pushed to the right edge, with a large blank area beside Komari's sidebar, when the browser window was 768px to 1023px wide (a phone in desktop-site mode is about 980px). Komari 1.6.2 switches its sidebar to the desktop style from 768px but only gets its two-column admin layout from 1024px, so the iframe's 300px intrinsic width sized the content column. While the page is open it now keeps Komari's two-column layout in that range, and removes the rule when the page unloads.
