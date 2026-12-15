@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Removed the page-only theme switch (跟随 / 亮色 / 暗色) from the top bar. The page always follows the Komari theme, reacts when Komari switches, and ignores any preview saved by an older version.
+- The empty top bar is hidden on narrow screens.
+
 ## 1.0.2
 
 - Fix: after an account was added, the "开始使用" card (with the add-account and check-update buttons) was hidden, so neither could be clicked. The card now stays, switches to an "账号" summary and keeps the add-account button.

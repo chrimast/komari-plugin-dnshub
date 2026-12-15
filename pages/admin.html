@@ -72,11 +72,6 @@
     .topbar { position:sticky; top:0; z-index:15; height:64px; padding:0 34px; display:flex; align-items:center; justify-content:space-between; gap:14px; border-bottom:1px solid var(--line); background:color-mix(in srgb,var(--surface) 88%,transparent); backdrop-filter:blur(14px); }
     .crumb { display:flex; align-items:center; gap:8px; min-width:0; font-size:12px; color:var(--muted); }
     .crumb strong { color:var(--ink-2); font-weight:750; }
-    .top-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
-    .seg { display:inline-flex; gap:3px; padding:3px; border-radius:10px; background:var(--alt); }
-    .seg button { border:0; border-radius:7px; padding:6px 10px; background:transparent; color:var(--muted); font:inherit; font-size:11px; font-weight:750; min-height:28px; cursor:pointer; }
-    .seg button[aria-pressed="true"] { background:var(--surface); color:var(--ink); box-shadow:0 1px 4px rgba(15,25,45,.08); }
-    .theme-state { font-size:11px; color:var(--muted); white-space:nowrap; }
 
     /* ===== page head ===== */
     .page-head { display:flex; align-items:flex-end; justify-content:space-between; gap:18px; flex-wrap:wrap; margin-bottom:18px; }
@@ -109,8 +104,6 @@
     fieldset { border:0; padding:0; margin:0; }
     .tab:hover { background:var(--alt); color:var(--ink); }
     .tab.active:hover { background:var(--blue-soft); color:var(--blue); }
-    .seg button:hover { background:var(--alt); color:var(--ink); }
-    .seg button[aria-pressed="true"]:hover { background:var(--surface); color:var(--ink); }
 
     /* ===== surfaces ===== */
     section.panel { display:none; }
@@ -191,10 +184,7 @@
     }
     @media (max-width:560px) {
       .content { padding:18px 12px 56px; }
-      .topbar { height:48px; padding:0 10px; }
-      .crumb { display:none; }
-      .theme-state { display:none; }
-      .seg button { padding:5px 8px; }
+      .topbar { display:none; }
       .grid { grid-template-columns:1fr; }
       .card { padding:14px; border-radius:13px; }
       .metrics { gap:9px; }
@@ -244,7 +234,6 @@
   </style>
   <script>
     (function () {
-      function readSession(key) { try { return window.sessionStorage.getItem(key); } catch (_) { return null; } }
       function readLocal(key) { try { return window.localStorage.getItem(key); } catch (_) { return null; } }
       function systemTheme() {
         try { return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"; } catch (_) { return "light"; }
@@ -266,10 +255,22 @@
         if (stored === "dark" || stored === "light") return stored;
         return systemTheme();
       }
-      const preview = readSession("dnshub-preview-appearance");
-      const theme = preview === "dark" || preview === "light" ? preview : hostTheme();
-      document.documentElement.dataset.dnsTheme = theme;
-      document.documentElement.style.colorScheme = theme;
+      function apply() {
+        const theme = hostTheme();
+        document.documentElement.dataset.dnsTheme = theme;
+        document.documentElement.style.colorScheme = theme;
+      }
+      apply();
+      try {
+        const parentWin = window.parent && window.parent !== window ? window.parent : null;
+        const root = parentWin && parentWin.document && parentWin.document.documentElement;
+        if (root && typeof MutationObserver === "function") new MutationObserver(apply).observe(root, { attributes: true, attributeFilter: ["class", "data-theme", "data-appearance", "style"] });
+      } catch (_) {}
+      try {
+        const media = window.matchMedia("(prefers-color-scheme: dark)");
+        if (media.addEventListener) media.addEventListener("change", apply);
+        else if (media.addListener) media.addListener(apply);
+      } catch (_) {}
       let embed = true;
       try {
         const params = new URLSearchParams(window.location.search);
@@ -315,14 +316,6 @@
 <main class="main">
   <header class="topbar">
     <div class="crumb"><strong>DNSHub</strong><span>/</span><span id="crumbCurrent">工作台</span></div>
-    <div class="top-actions">
-      <span class="theme-state" id="themeState">跟随 Komari</span>
-      <div class="seg" id="themeSwitch" role="group" aria-label="页面外观">
-        <button type="button" data-theme-choice="auto" aria-pressed="true">跟随</button>
-        <button type="button" data-theme-choice="light" aria-pressed="false">亮色</button>
-        <button type="button" data-theme-choice="dark" aria-pressed="false">暗色</button>
-      </div>
-    </div>
   </header>
   <div class="content">
     <header class="page-head">
@@ -505,23 +498,6 @@
   document.querySelectorAll(".nav .tab").forEach((tab) => tab.addEventListener("click", () => showPanel(tab.dataset.panel)));
   $("goAccounts").addEventListener("click", () => { showPanel("accounts"); openAccount(null); });
 
-  function applyTheme(choice) {
-    try { if (choice === "auto") sessionStorage.removeItem("dnshub-preview-appearance"); else sessionStorage.setItem("dnshub-preview-appearance", choice); } catch (_) {}
-    let theme = choice;
-    if (choice === "auto") {
-      theme = "light";
-      try {
-        const root = window.parent && window.parent !== window && window.parent.document.documentElement;
-        if (root && (root.classList.contains("dark") || String(root.getAttribute("data-theme")).toLowerCase() === "dark")) theme = "dark";
-        else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches && !root) theme = "dark";
-      } catch (_) { if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) theme = "dark"; }
-    }
-    document.documentElement.dataset.dnsTheme = theme; document.documentElement.style.colorScheme = theme;
-    $("themeState").textContent = choice === "auto" ? "跟随 Komari" : (choice === "dark" ? "暗色" : "亮色");
-    document.querySelectorAll("#themeSwitch button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeChoice === choice)));
-  }
-  document.querySelectorAll("#themeSwitch button").forEach((b) => b.addEventListener("click", () => applyTheme(b.dataset.themeChoice)));
-  (function initTheme() { let stored = "auto"; try { stored = sessionStorage.getItem("dnshub-preview-appearance") || "auto"; } catch (_) {} applyTheme(stored); })();
 
   // ---- bootstrap / overview ------------------------------------------------
   async function loadBoot() {

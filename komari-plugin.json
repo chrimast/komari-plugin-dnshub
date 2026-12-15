@@ -9,7 +9,7 @@
     "en": "Manage DNS accounts, domains and records of several providers from Komari, with scheduled Cloudflare preferred-IP updates."
   },
   "author": "chrimast",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "komari": ">=1.4.3",
   "entry": "script.js",
   "permissions": {

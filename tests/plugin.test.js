@@ -400,3 +400,42 @@ test("declining the confirmation downloads nothing", async () => {
   await m.installUpdate();
   assert.equal(m.calls.filter((c) => c.url).length, 0);
 });
+
+function earlyThemeScript(page) {
+  const at = page.indexOf("function hostTheme()");
+  assert.ok(at > 0, "early theme script");
+  const open = page.indexOf(">", page.lastIndexOf("<script", at)) + 1;
+  return page.slice(open, page.indexOf("</script>", at));
+}
+function runEarlyTheme(page, { parentClass = "", session = {} } = {}) {
+  const root = { dataset: {}, style: {} };
+  const parentRoot = { cls: parentClass, getAttribute: () => "", classList: { contains: (name) => parentRoot.cls === name } };
+  const observers = [];
+  const mediaListeners = [];
+  const win = {
+    sessionStorage: { getItem: (name) => (name in session ? session[name] : null) },
+    localStorage: { getItem: () => null },
+    matchMedia: () => ({ matches: false, addEventListener: (_type, fn) => mediaListeners.push(fn) }),
+    location: { search: "" },
+    parent: { document: { documentElement: parentRoot }, getComputedStyle: () => ({ colorScheme: "" }) },
+  };
+  win.self = win; win.top = win.parent;
+  class FakeObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe(target, spec) { this.target = target; this.spec = spec; } }
+  vm.runInNewContext(earlyThemeScript(page), { window: win, document: { documentElement: root }, URLSearchParams, MutationObserver: FakeObserver });
+  return { root, parentRoot, observers, mediaListeners };
+}
+
+test("the page has no independent theme switch and keeps following Komari while open", () => {
+  assert.doesNotMatch(DNS_PAGE, /themeSwitch|themeState|data-theme-choice|theme-state|preview-appearance/);
+  assert.doesNotMatch(DNS_PAGE, /class="seg"|\.seg\b/);
+  const stale = { "dnshub-preview-appearance": "dark" };
+  const run = runEarlyTheme(DNS_PAGE, { parentClass: "light", session: stale });
+  assert.equal(run.root.dataset.dnsTheme, "light", "a preview left by an older version is ignored");
+  assert.equal(run.observers.length, 1, "watches the Komari root element");
+  assert.deepEqual(Array.from(run.observers[0].spec.attributeFilter), ["class", "data-theme", "data-appearance", "style"]);
+  assert.equal(run.mediaListeners.length, 1, "reacts to the system colour scheme");
+  run.parentRoot.cls = "dark";
+  run.observers[0].cb();
+  assert.equal(run.root.dataset.dnsTheme, "dark");
+  assert.equal(run.root.style.colorScheme, "dark");
+});
