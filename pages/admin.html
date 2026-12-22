@@ -231,6 +231,13 @@
       td[data-label]::before { content:attr(data-label); display:inline-block; min-width:64px; margin-right:8px; color:var(--muted); font-size:11px; font-weight:700; }
       td[data-label] .row-actions { display:inline-flex; vertical-align:middle; }
     }
+      #pluginUpdateCard .update-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    #pluginUpdateCard .update-info { min-width:0; flex:1 1 360px; overflow-wrap:anywhere; }
+    #pluginUpdateCard h2 { margin:0 0 4px; }
+    #pluginUpdateCard p { margin:4px 0 0; }
+    #pluginUpdateCard .actions { display:flex; flex-wrap:wrap; gap:8px; margin:0; }
+    #pluginUpdateCard button { padding:6px 12px; font-size:12px; }
+    #pluginUpdateStatus:empty { display:none; }
   </style>
   <script>
     (function () {
@@ -340,7 +347,17 @@
       <div class="actions"><button id="goAccounts" type="button">添加账号</button></div>
     </div>
     <div id="storageNotice" class="notice" hidden></div>
-    <div class="card" id="pluginUpdateCard"><h2>插件更新</h2><p class="muted small" style="margin:4px 0;overflow-wrap:anywhere">GitHub 仓库：<a href="https://github.com/chrimast/komari-plugin-dnshub" target="_blank" rel="noopener noreferrer">https://github.com/chrimast/komari-plugin-dnshub</a></p><p class="muted small">检查官方发布的新版本，并在确认后安装。</p><div class="actions"><button id="checkUpdate" class="secondary" type="button">检查更新</button><button id="installUpdate" type="button" hidden>安装更新</button></div><p id="pluginUpdateStatus" class="status muted" role="status"></p></div>
+    <div class="card" id="pluginUpdateCard">
+      <div class="update-row">
+        <div class="update-info">
+          <h2>插件更新</h2>
+          <p class="muted small">GitHub 仓库：<a href="https://github.com/chrimast/komari-plugin-dnshub" target="_blank" rel="noopener noreferrer">https://github.com/chrimast/komari-plugin-dnshub</a></p>
+          <p class="muted small"><span id="updateCurrentVersion"></span>更新包从官方 GitHub 发布页下载并校验后，由 Komari 替换并重启插件。</p>
+        </div>
+        <div class="actions"><button id="checkUpdate" class="secondary" type="button">检查更新</button><button id="installUpdate" type="button" hidden>安装更新</button></div>
+      </div>
+      <p id="pluginUpdateStatus" class="status muted" role="status"></p>
+    </div>
   </section>
 
   <section id="accounts" class="panel">
@@ -509,6 +526,7 @@
     $("mProviders").textContent = String(boot.providers.length);
     $("mProvidersFoot").textContent = boot.providers.map((p) => p.name).join(" · ");
     $("mVersion").textContent = "v" + boot.version;
+    if ($("updateCurrentVersion")) $("updateCurrentVersion").textContent = boot.version ? "当前 v" + boot.version + "。" : "";
     const notice = $("storageNotice"); notice.hidden = !boot.storageError; notice.textContent = boot.storageError || "";
     const hasAccounts = boot.accounts.length > 0;
     $("startTitle").textContent = hasAccounts ? "账号" : "开始使用";
