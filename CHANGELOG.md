@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.4
+
+- 在插件更新栏添加 DNSHub 的 GitHub 仓库链接。
+
 ## 1.0.3
 
 - Removed the page-only theme switch (跟随 / 亮色 / 暗色) from the top bar. The page always follows the Komari theme, reacts when Komari switches, and ignores any preview saved by an older version.
